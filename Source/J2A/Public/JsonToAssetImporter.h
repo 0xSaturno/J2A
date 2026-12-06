@@ -38,7 +38,21 @@ public:
 	 */
 	static bool RelinkInstanceParent(UMaterialInstanceConstant* Instance);
 
+	/**
+	 * Off by default: instances are imported without static switches and property overrides, which would
+	 * make stock UE cook its own shaders that the game can't run. Remembered for the editor session.
+	 */
+	static bool bImportStaticPermutation;
+
+	/**
+	 * What an instance JSON has that bImportStaticPermutation decides on, e.g. "20 static switch(es), TwoSided";
+	 * empty if nothing, or if the JSON is not a Material Instance.
+	 */
+	static FString DescribeStaticPermutation(const FString& JsonString);
+
 private:
+	static FString DescribeStaticPermutation(const TSharedPtr<FJsonObject>& Props);
+
 	// The asset object of an FModel export, or null if the text is not one
 	static TSharedPtr<FJsonObject> ParseRootObject(const FString& JsonString);
 

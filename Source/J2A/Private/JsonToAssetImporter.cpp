@@ -23,6 +23,7 @@
 #include "Widgets/Notifications/SNotificationList.h"
 #include "MaterialEditingLibrary.h"
 #include "Misc/PackageName.h"
+#include "Misc/OutputDeviceNull.h"
 
 namespace J2ANotifs
 {
@@ -46,6 +47,80 @@ static bool IsDummyMaster(const UMaterial* Material)
 		}
 	}
 	return true;
+}
+
+// Copies the game's overrides as listed: only flags the game set turn on, so a value with its flag off (e.g. BlendMode) stays inert and the parent's applies
+static FMaterialInstanceBasePropertyOverrides ImportBasePropertyOverrides(const FJsonObject& Json, const FString& MIName)
+{
+	FMaterialInstanceBasePropertyOverrides Overrides;
+	FOutputDeviceNull Quiet;
+	for (const auto& Field : Json.Values)
+	{
+		FProperty* Prop = FMaterialInstanceBasePropertyOverrides::StaticStruct()->FindPropertyByName(*Field.Key);
+		bool bOk = false;
+		if (Prop && Field.Value.IsValid())
+		{
+			FString Text;
+			if (Field.Value->TryGetString(Text) && Field.Value->Type == EJson::String)
+			{
+				// FModel writes enums as "EBlendMode::BLEND_Masked"; an unknown value (a game-only enum entry) fails here
+				const int32 Pos = Text.Find(TEXT("::"));
+				bOk = Prop->ImportText_InContainer(Pos == INDEX_NONE ? *Text : *Text + Pos + 2, &Overrides, nullptr, PPF_None, &Quiet) != nullptr;
+			}
+			else
+			{
+				bOk = FJsonObjectConverter::JsonValueToUProperty(Field.Value, Prop, Prop->ContainerPtrToValuePtr<void>(&Overrides));
+			}
+		}
+		if (!bOk)
+		{
+			UE_LOG(LogTemp, Log, TEXT("J2A: %s: skipped base property override '%s', this engine lacks it or its value"), *MIName, *Field.Key);
+		}
+	}
+
+	return Overrides;
+}
+
+bool FJsonToAssetImporter::bImportStaticPermutation = false;
+
+FString FJsonToAssetImporter::DescribeStaticPermutation(const FString& JsonString)
+{
+	const TSharedPtr<FJsonObject> RootObject = ParseRootObject(JsonString);
+	FString Type;
+	if (!RootObject.IsValid() || !RootObject->TryGetStringField(TEXT("Type"), Type) || Type != TEXT("MaterialInstanceConstant"))
+	{
+		return FString();
+	}
+	const TSharedPtr<FJsonObject>* Props;
+	return RootObject->TryGetObjectField(TEXT("Properties"), Props) ? DescribeStaticPermutation(*Props) : FString();
+}
+
+FString FJsonToAssetImporter::DescribeStaticPermutation(const TSharedPtr<FJsonObject>& Props)
+{
+	TArray<FString> Parts;
+	const TSharedPtr<FJsonObject>* StaticParams;
+	const TArray<TSharedPtr<FJsonValue>>* StaticSwitches = nullptr;
+	if (Props->TryGetObjectField(TEXT("StaticParametersRuntime"), StaticParams) && StaticParams->IsValid()
+		&& (*StaticParams)->TryGetArrayField(TEXT("StaticSwitchParameters"), StaticSwitches) && StaticSwitches->Num() > 0)
+	{
+		Parts.Add(FString::Printf(TEXT("%d static switch(es)"), StaticSwitches->Num()));
+	}
+
+	// Only overrides this engine has: the game-only ones are dropped either way
+	const TSharedPtr<FJsonObject>* OverridesJson;
+	if (Props->TryGetObjectField(TEXT("BasePropertyOverrides"), OverridesJson) && OverridesJson->IsValid())
+	{
+		for (const auto& Field : (*OverridesJson)->Values)
+		{
+			bool bOn = false;
+			if (Field.Key.StartsWith(TEXT("bOverride_")) && Field.Value->TryGetBool(bOn) && bOn
+				&& FMaterialInstanceBasePropertyOverrides::StaticStruct()->FindPropertyByName(*Field.Key))
+			{
+				Parts.Add(Field.Key.RightChop(10));
+			}
+		}
+	}
+	return FString::Join(Parts, TEXT(", "));
 }
 
 TSharedPtr<FJsonObject> FJsonToAssetImporter::ParseRootObject(const FString& JsonString)
@@ -295,7 +370,7 @@ UObject* FJsonToAssetImporter::ImportMaterialInstance(TSharedPtr<FJsonObject> Js
 				// Auto-generate the parent Master Material if it doesn't exist, using the MI's parameters!
 				else if (!LoadedParent)
 				{
-					J2ANotifs::ShowNotification(FString::Printf(TEXT("MaterialInstance: Missing Master dependency '%s'"), *ParentName));
+					J2ANotifs::ShowNotification(FString::Printf(TEXT("MaterialInstance: Creating missing parent Master '%s'"), *ParentName));
 
 					UPackage* ParentPackage = CreatePackage(*ObjectPath);
 					ParentMat = NewObject<UMaterial>(ParentPackage, UMaterial::StaticClass(), *ParentName, RF_Public | RF_Standalone);
@@ -374,32 +449,58 @@ UObject* FJsonToAssetImporter::ImportMaterialInstance(TSharedPtr<FJsonObject> Js
 			}
 		}
 
-		const TSharedPtr<FJsonObject>* StaticParams;
-		const TArray<TSharedPtr<FJsonValue>>* StaticSwitches = nullptr;
-		if (Props->TryGetObjectField(TEXT("StaticParametersRuntime"), StaticParams) && StaticParams->IsValid()
-			&& (*StaticParams)->TryGetArrayField(TEXT("StaticSwitchParameters"), StaticSwitches))
+		FStaticParameterSet StaticParameters;
+		NewMI->GetStaticParameterValues(StaticParameters);
+		FMaterialInstanceBasePropertyOverrides Overrides;
+
+		// Static switches and property overrides make stock UE cook its own shaders, which the game can't run (worldgrid).
+		// Without them the instance uses its parent's game-cooked shaders; parameter values still apply
+		const FString Skipped = DescribeStaticPermutation(Props);
+		if (!bImportStaticPermutation)
 		{
-			FStaticParameterSet StaticParameters;
-			NewMI->GetStaticParameterValues(StaticParameters);
-
-			for (auto& Elem : *StaticSwitches)
+			for (FStaticSwitchParameter& Switch : StaticParameters.StaticSwitchParameters)
 			{
-				auto ParamObj = Elem->AsObject();
-				auto ParamInfo = ParamObj->GetObjectField(TEXT("ParameterInfo"));
-				FName ParamName = FName(*ParamInfo->GetStringField(TEXT("Name")));
-
-				for (FStaticSwitchParameter& Switch : StaticParameters.StaticSwitchParameters)
+				Switch.bOverride = false;
+			}
+			if (!Skipped.IsEmpty())
+			{
+				UE_LOG(LogTemp, Log, TEXT("J2A: %s: imported without %s, so it may look different from the game"), *NewMI->GetName(), *Skipped);
+			}
+		}
+		else
+		{
+			const TSharedPtr<FJsonObject>* StaticParams;
+			const TArray<TSharedPtr<FJsonValue>>* StaticSwitches = nullptr;
+			if (Props->TryGetObjectField(TEXT("StaticParametersRuntime"), StaticParams) && StaticParams->IsValid()
+				&& (*StaticParams)->TryGetArrayField(TEXT("StaticSwitchParameters"), StaticSwitches))
+			{
+				for (auto& Elem : *StaticSwitches)
 				{
-					if (Switch.ParameterInfo.Name == ParamName)
+					auto ParamObj = Elem->AsObject();
+					auto ParamInfo = ParamObj->GetObjectField(TEXT("ParameterInfo"));
+					FName ParamName = FName(*ParamInfo->GetStringField(TEXT("Name")));
+
+					for (FStaticSwitchParameter& Switch : StaticParameters.StaticSwitchParameters)
 					{
-						Switch.Value = ParamObj->GetBoolField(TEXT("Value"));
-						Switch.bOverride = true;
+						if (Switch.ParameterInfo.Name == ParamName)
+						{
+							Switch.Value = ParamObj->GetBoolField(TEXT("Value"));
+							Switch.bOverride = true;
+						}
 					}
 				}
 			}
 
-			NewMI->UpdateStaticPermutation(StaticParameters);
+			const TSharedPtr<FJsonObject>* OverridesJson;
+			if (Props->TryGetObjectField(TEXT("BasePropertyOverrides"), OverridesJson) && OverridesJson->IsValid())
+			{
+				Overrides = ImportBasePropertyOverrides(**OverridesJson, NewMI->GetName());
+			}
 		}
+
+		// One call rebuilds the static permutation for both the switches and the base property overrides
+		NewMI->UpdateStaticPermutation(StaticParameters, Overrides);
+		NewMI->UpdateOverridableBaseProperties();
 	}
 
 	NewMI->PostEditChange();

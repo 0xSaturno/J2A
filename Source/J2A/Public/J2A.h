@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Modules/ModuleManager.h"
+#include "ContentBrowserDelegates.h"
 
 class FJ2AModule : public IModuleInterface
 {
@@ -16,4 +17,5 @@ private:
 	void OnUpdateAssetClicked();
 	void OnRefreshInstancesClicked();
 	void OnReloadInstanceClicked();
+	bool OnAssetViewDrop(const FAssetViewDragAndDropExtender::FPayload& Payload);
 };

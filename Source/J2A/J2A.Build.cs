@@ -29,7 +29,8 @@ public class J2A : ModuleRules
 				"ContentBrowser",
 				"ContentBrowserData",
 				"AssetRegistry",
-				"MaterialEditor"
+				"MaterialEditor",
+				"ToolWidgets"
 			}
 		);
 	}
