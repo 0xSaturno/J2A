@@ -12,3 +12,5 @@ RELEASE/
 .idea/
 *.xcworkspace
 *.DS_Store
+Config/
+package.ps1

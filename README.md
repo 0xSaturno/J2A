@@ -43,6 +43,14 @@ With a focus on preserving hierarchies and visual data, it automates the tedious
 
 Both methods ask before overwriting an existing asset. Rows or fields that could not be read are reported in a notification and the Output Log.
 
+Existing Materials and Material Instances are updated in place, so meshes and instances using them stay linked.
+
+**Static switches and property overrides**
+
+Material Instances are imported without their static switches and base property overrides by default. With them, stock UE cooks its own shaders, which the game can't run (the material shows as worldgrid in game). Parameter values still apply, but the instance may look different from the game.
+
+To import them anyway, tick `Import static switches and property overrides anyway (advanced)` in the import dialog. The choice is remembered until you close the editor.
+
 **Updating an existing asset**
 
 Right-click a Material or Material Instance and select `Update from JSON...`. The JSON must be of the same type as the asset, otherwise it is skipped.
